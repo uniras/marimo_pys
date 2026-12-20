@@ -1,17 +1,101 @@
+"""Run Python functions as PyScript inside marimo.
+
+The work is split into three layers that can be used on their own:
+
+* :func:`create_source` -- async function (or source string) -> PyScript source
+* :func:`create_html`   -- source -> complete HTML document (no marimo needed)
+* :func:`run_pyscript`  -- HTML -> ``mo.Html`` iframe or :class:`PysWidget`
+"""
+
+import ast
 import inspect
 import textwrap
 import html
 import json
 import base64
 
-from typing import Callable, Optional, Union, Any
+from typing import TYPE_CHECKING, Callable, Optional, Union, Any
 
-import marimo as mo
 from anywidget import AnyWidget
 import traitlets
 
+if TYPE_CHECKING:
+    import marimo as mo
 
-def __create_html(
+__all__ = ['create_source', 'create_html', 'run_pyscript', 'PysWidget']
+
+_UNSET: Any = object()
+
+
+def _function_source(func: Callable) -> 'tuple[str, str]':
+    """Return (source without decorators, function name) for an async function."""
+    try:
+        source = textwrap.dedent(inspect.getsource(func))
+    except (OSError, TypeError) as e:
+        raise ValueError(f'Could not get the source of {func!r}: {e}') from e
+
+    tree = ast.parse(source)
+    node = tree.body[0] if tree.body else None
+    if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        raise ValueError('code must be a function defined with def / async def.')
+    if not isinstance(node, ast.AsyncFunctionDef):
+        raise TypeError(f'{node.name!r} must be an async function;\n'
+                        f'declare it as async def {node.name}(js, data).')
+
+    # Drop decorator lines: they refer to names that do not exist in the browser.
+    # Slicing by line number (instead of ast.unparse) keeps the original formatting.
+    lines = source.splitlines(keepends=True)
+    return ''.join(lines[node.lineno - 1:]), node.name
+
+
+def create_source(
+    code: Union[Callable, str],
+    data: Optional[dict[str, Any]] = _UNSET,
+    ready_signal: bool = True,
+) -> str:
+    """Build the Python source that PyScript runs.
+
+    Args:
+        code (Union[Callable, str]): An async function ``async def f(js, data)`` or raw
+            source code. Raw source is returned unchanged.
+        data (Optional[dict[str, Any]]): How the function receives ``data``.
+            When omitted, it is read at runtime from ``globalThis.pys_data``
+            (which :func:`create_html` defines). When a dictionary is given, it is
+            embedded in the source, so the result also runs on pages that do not
+            define ``pys_data`` (e.g. a ``main.py`` for a standalone PyScript page).
+        ready_signal (bool): Post ``'marimo-pys:ready'`` to the parent window before
+            calling the function (used by :class:`PysWidget`). Default is True.
+
+    Returns:
+        str: Python source code. For a function, it is the function's own source
+        followed by ``await f(js, data)``.
+    """
+    if isinstance(code, str):
+        return code
+    if not callable(code):
+        raise TypeError('code must be either a callable or a string representing the source code.')
+
+    func_source, func_name = _function_source(code)
+
+    if data is _UNSET:
+        data_expr = 'json.loads(js.JSON.stringify(js.globalThis.pys_data))'
+    elif isinstance(data, dict) or data is None:
+        literal = json.dumps(data or {}, allow_nan=False, ensure_ascii=False, separators=(',', ':'))
+        data_expr = f'json.loads({literal!r})'
+    else:
+        raise TypeError('data must be a dictionary.')
+
+    ready = "js.window.parent.postMessage('marimo-pys:ready', '*')\n" if ready_signal else ''
+    return f'''{func_source}
+
+import js
+import json
+
+{ready}await {func_name}(js, {data_expr})
+'''
+
+
+def create_html(
     code: Union[Callable, str],
     body_style: str = '',
     config: Optional[dict[str, Any]] = None,
@@ -24,7 +108,15 @@ def __create_html(
     pys_version: str = '2026.7.3',
     pys_type: str = 'mpy',
 ) -> str:
+    """Build a complete HTML document that runs ``code`` with PyScript.
 
+    Does not depend on marimo: the result can be shown in any iframe, saved as a
+    file, or passed to other tools (e.g. ``asgi_iframe(app, html)``).
+    The arguments have the same meaning as in :func:`run_pyscript`.
+
+    Returns:
+        str: The HTML document.
+    """
     # Set default values for optional parameters
     config = config or {}
     data = data or {}
@@ -32,33 +124,7 @@ def __create_html(
     add_module = add_module or []
     add_css = add_css or []
 
-    # Validate the input function and extract its source code
-    if callable(code):
-        # Validate that the function has a valid name
-        func_name: Optional[str] = getattr(code, '__name__', None)
-        if not func_name or not func_name.isidentifier():
-            raise ValueError('Provided function must have a valid name.')
-
-        # Validate that the function is a coroutine function
-        if not inspect.iscoroutinefunction(code):
-          raise TypeError(f'{func_name!r} must be an async function;\ndeclare it as async def {func_name!r}(js, data).')
-
-        # Extract function source code as a string and normalize it by left-justifying it
-        clean_source = textwrap.dedent(inspect.getsource(code))
-
-        execute_script = f'''{clean_source}
-
-import js
-import json
-
-js.window.parent.postMessage('marimo-pys:ready', '*')
-await {func_name}(js, json.loads(js.JSON.stringify(js.globalThis.pys_data)))
-'''
-    elif isinstance(code, str):
-        # If func is a string, treat it as raw source code
-        execute_script = code
-    else:
-        raise TypeError('code must be either a callable or a string representing the source code.')
+    execute_script = create_source(code)
 
     # Encode the script in base64 for embedding in the HTML
     b64_script = base64.b64encode(execute_script.encode()).decode()
@@ -67,7 +133,7 @@ await {func_name}(js, json.loads(js.JSON.stringify(js.globalThis.pys_data)))
     if isinstance(config, dict):
         config_json = html.escape(json.dumps(config, allow_nan=False, ensure_ascii=False, separators=(',', ':')))
     else:
-        raise TypeError('data must be a dictionary.')
+        raise TypeError('config must be a dictionary.')
 
     # Convert data dictionaries to JSON
     if isinstance(data, dict):
@@ -239,7 +305,7 @@ export default { render };
         if isinstance(data, dict):
             self.data = data
         else:
-            raise('data must be a dictionary.')
+            raise TypeError('data must be a dictionary.')
 
 
 def run_pyscript(
@@ -259,7 +325,7 @@ def run_pyscript(
     pys_version: str = '2026.7.3',
     pys_type: str = 'mpy',
     widget: bool = False
-) -> Union[mo.Html, PysWidget]:
+) -> Union['mo.Html', PysWidget]:
     """
     Generates HTML to execute the specified Python function as a PyScript and returns it as an Marimo iframe.
 
@@ -271,7 +337,7 @@ def run_pyscript(
             Only the function's own source is transferred: it runs in a fresh
             interpreter with no access to the surrounding module's imports, globals or
             closure variables, so every import must happen inside the function body.
-            Decorators are not supported.
+            Decorator lines are removed from the transferred source.
         width (str): Width of the iframe. Default is '100%'.
         height (str): Height of the iframe. Default is '200px'.
         body_style (str): Additional CSS styles for the body. Default is ''.
@@ -292,10 +358,17 @@ def run_pyscript(
         Union[mo.Html, PysWidget]: An HTML object containing the iframe with the PyScript execution, or a PysWidget if `widget` is True.
     """
 
-    html_data = __create_html(code, body_style, config, data, add_script, add_module, add_css, add_dangerous_html, terminal, pys_version, pys_type)
- 
+    html_data = create_html(
+        code, body_style=body_style, config=config, data=data,
+        add_script=add_script, add_module=add_module, add_css=add_css,
+        add_dangerous_html=add_dangerous_html, terminal=terminal,
+        pys_version=pys_version, pys_type=pys_type,
+    )
+
     if widget:
         return PysWidget(html_data, width, height, iframe_style, iframe_sandbox, data or {})
     else:
+        import marimo as mo
+
         # Wrap in an iframe and return
         return mo.Html(f'<iframe srcdoc="{html.escape(html_data)}" width="{html.escape(width)}" height="{html.escape(height)}" style="{html.escape(iframe_style)}" sandbox="{html.escape(iframe_sandbox)}"></iframe>')
